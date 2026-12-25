@@ -6,9 +6,8 @@ prices, and looks for arbs and middles the moment they arrive, so alerts are
 never built from an older scan. Player props are NOT covered.
 
 Discord links (Render environment):
-    MLB_DISCORD_WEBHOOKS_MIDDLE      NFL/NBA middles
-    MLB_DISCORD_WEBHOOKS_ARB_MIDDLE  NFL/NBA arbs
-    MLB_DISCORD_WEBHOOKS_CBB         college baseball, both kinds (optional)
+    MLB_DISCORD_WEBHOOKS_MIDDLE      middles, every sport
+    MLB_DISCORD_WEBHOOKS_ARB_MIDDLE  arbs, every sport
     Result_Webhook                   weekly report (optional)
 
     python -m src.alert_bot          # run forever
@@ -18,7 +17,6 @@ Discord links (Render environment):
 from __future__ import annotations
 
 import argparse
-import copy
 import logging
 import os
 import time
@@ -93,16 +91,11 @@ def run_pass(conn, config) -> None:
     from src.alert_results import log_sent, post_weekly
     from src.worker import _deliver_new_opportunity_alerts, _release_undeliverable_claims
 
-    college_url = os.environ.get("MLB_DISCORD_WEBHOOKS_CBB", "").strip()
     for league in LEAGUES:
         try:
             results = {league.name: scan_league(conn, league)}
-            to = config
-            if league.college and college_url:  # its own channel, for arbs and middles alike
-                to = copy.copy(config)
-                to.discord_webhook_urls_arb_middle = to.discord_webhook_urls_middle = college_url
-            _release_undeliverable_claims(conn, to, results)
-            _deliver_new_opportunity_alerts(conn, to, results)
+            _release_undeliverable_claims(conn, config, results)
+            _deliver_new_opportunity_alerts(conn, config, results)
             log_sent(conn, league.name, results[league.name])
         except Exception as exc:  # one league's outage must not stop the others
             logger.error("[%s] pass failed: %s: %s", league.name, type(exc).__name__, sanitize_message(str(exc)))
