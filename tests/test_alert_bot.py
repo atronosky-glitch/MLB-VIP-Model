@@ -106,3 +106,10 @@ def test_each_kind_goes_to_its_own_channel_for_every_league(bot):
     bot.run()
     for league in alert_bot.LEAGUES:
         assert {u for u, t in bot.sent if f"[{league.name}]" in t} == {"https://arb", "https://mid"}
+
+
+def test_college_baseball_gets_its_own_channel(bot, monkeypatch):
+    monkeypatch.setenv("MLB_DISCORD_WEBHOOKS_CBB", "https://cbb")
+    bot.events = {"baseball_ncaa": [soon(gid="1")], "americanfootball_nfl": [soon(gid="2")]}
+    bot.run()
+    assert sorted((u, "[NCAA Baseball]" in t) for u, t in bot.sent) == [("https://arb", False), ("https://cbb", True)]

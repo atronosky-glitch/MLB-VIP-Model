@@ -1,10 +1,15 @@
 """Low-cost arbitrage/middle alerts: The Odds API -> Discord, nothing else.
 
 Replaces src.worker when only the Discord alerts matter. No PostgreSQL, website,
-SportsGameOdds or Pinnacle feed: one small process and a SQLite file (which only
-remembers what was already sent). Fetches moneyline, spread/run line and total
+SportsGameOdds or Pinnacle feed: one small process and a SQLite file (which remembers what was already sent and how it did). Fetches moneyline, spread/run line and total
 prices, and looks for arbs and middles the moment they arrive, so alerts are
 never built from an older scan. Player props are NOT covered.
+
+Discord links (Render environment):
+    MLB_DISCORD_WEBHOOKS_MIDDLE      NFL/NBA middles
+    MLB_DISCORD_WEBHOOKS_ARB_MIDDLE  NFL/NBA arbs
+    MLB_DISCORD_WEBHOOKS_CBB         college baseball, both kinds (optional)
+    Result_Webhook                   weekly report (optional)
 
     python -m src.alert_bot          # run forever
     python -m src.alert_bot --once   # one pass, then exit
@@ -13,6 +18,7 @@ never built from an older scan. Player props are NOT covered.
 from __future__ import annotations
 
 import argparse
+import copy
 import logging
 import os
 import time
@@ -84,15 +90,26 @@ def scan_league(conn, league: League, now: datetime | None = None) -> dict:
 
 def run_pass(conn, config) -> None:
     from src.failure_diagnostics import sanitize_message
+    from src.alert_results import log_sent, post_weekly
     from src.worker import _deliver_new_opportunity_alerts, _release_undeliverable_claims
 
+    college_url = os.environ.get("MLB_DISCORD_WEBHOOKS_CBB", "").strip()
     for league in LEAGUES:
         try:
             results = {league.name: scan_league(conn, league)}
-            _release_undeliverable_claims(conn, config, results)
-            _deliver_new_opportunity_alerts(conn, config, results)
+            to = config
+            if league.college and college_url:  # its own channel, for arbs and middles alike
+                to = copy.copy(config)
+                to.discord_webhook_urls_arb_middle = to.discord_webhook_urls_middle = college_url
+            _release_undeliverable_claims(conn, to, results)
+            _deliver_new_opportunity_alerts(conn, to, results)
+            log_sent(conn, league.name, results[league.name])
         except Exception as exc:  # one league's outage must not stop the others
             logger.error("[%s] pass failed: %s: %s", league.name, type(exc).__name__, sanitize_message(str(exc)))
+    try:
+        post_weekly(conn, config.results_webhook_url)
+    except Exception as exc:
+        logger.error("[RESULTS] %s: %s", type(exc).__name__, sanitize_message(str(exc)))
 
 
 def main(argv=None) -> None:
