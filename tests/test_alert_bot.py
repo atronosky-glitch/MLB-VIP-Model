@@ -53,7 +53,8 @@ def test_only_pays_for_leagues_with_games_soon(bot):
     bot.events = {"americanfootball_nfl": [soon(hours=30)], "baseball_ncaa": [soon()]}
     bot.run()
     assert [c["sport_key"] for c in bot.calls] == ["baseball_ncaa"]
-    assert len(bot.calls[0]["bookmakers"].split(",")) <= 10
+    books = bot.calls[0]["bookmakers"].split(",")
+    assert len(set(books)) == 10 and {"ballybet", "betmgm", "betrivers"} <= set(books)
     assert "run-rule" in bot.sent[0][1]
 
 

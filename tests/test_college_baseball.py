@@ -197,3 +197,80 @@ def test_other_leagues_show_both_bet_sizes():
         "over_line": 44.5, "over_sportsbook": "dk", "over_stake_pct": .4, "under_line": 47.5,
         "under_sportsbook": "fd", "under_stake_pct": .6}])
     assert "BET: 0.60u on Over 44.5 @ dk  +  0.90u on Under 47.5 @ fd" in mid
+
+
+# ── Run rule (10-run mercy) ───────────────────────────────────────
+
+def rl(price_home, price_away, pt=-5.5, ml=(-350, 280)):
+    return {"spreads": (pt, price_home, price_away), "h2h": ml}
+
+
+def one(books, a, b):
+    return next(o for o in cb.find_opportunities(game(books), NOW)
+                if (o["book_a"], o["book_b"]) == (a, b) and o["low"] == o["high"] == 5.5)
+
+
+def test_favorite_at_refunding_book_is_a_trap():
+    # Home -5.5 refunded at BetRivers while FanDuel grades +5.5 a loss.
+    o = one({"betrivers": rl(110, -140), "fanduel": rl(-140, 105)}, "betrivers", "fanduel")
+    assert o["kind"] == "TRAP" and o["worst"] > 0 and o["run_rule_ev"] < 0
+    assert o["run_rule_worst"] == pytest.approx(-o["stake_b"])
+    assert cb.to_shared_schema([o]) == ([], [])
+
+
+def test_dog_at_refunding_book_helps_but_is_not_called_guaranteed():
+    from src.message_formatter import format_arbitrage_alert
+    o = one({"fanduel": rl(110, -140), "betrivers": rl(-140, 105)}, "fanduel", "betrivers")
+    assert o["kind"] == "ARB" and o["run_rule_ev"] > 0
+    assert o["run_rule_worst"] == pytest.approx(-o["stake_a"])   # underdog wins by 10+
+    text = format_arbitrage_alert(cb.to_shared_schema([o])[0])
+    assert "NOT GUARANTEED" in text and "Guaranteed ROI" not in text and "confirm the rule at betrivers" in text
+
+
+@pytest.mark.parametrize("fav,dog", [("betmgm", "fanduel"), ("fanduel", "draftkings")])
+def test_run_lines_that_settle_everywhere_stay_guaranteed(fav, dog):
+    o = one({fav: rl(110, -140), dog: rl(-140, 105)}, fav, dog)
+    assert o["kind"] == "ARB" and o["run_rule_ev"] == 0 and o["flags"] == []
+
+
+def test_totals_over_belongs_at_the_refunding_book():
+    side = lambda over, under: {"totals": (12.5, over, under), "h2h": (-150, 130)}
+    good = cb.find_opportunities(game({"betmgm": side(106, -140), "fanduel": side(-140, 106)}), NOW)[0]
+    bad = cb.find_opportunities(game({"fanduel": side(101, -140), "betmgm": side(-140, 101)}), NOW)[0]
+    assert good["kind"] == "ARB" and good["run_rule_worst"] > 0 and "HELPS" in good["flags"][0]
+    assert not cb.to_shared_schema([good])[0][0]["not_guaranteed"]
+    assert bad["kind"] == "TRAP" and "NOT GUARANTEED" in bad["flags"][0]
+
+
+def test_run_rule_payouts_match_grading_the_tickets_by_hand():
+    for ba in ("fanduel", "betrivers", "betmgm"):
+        for bb in ("draftkings", "ballybet", "williamhill_us"):
+            for total in (False, True):
+                a = {"number": "total" if total else "margin", "line": 12.5 if total else 5.5, "book": ba, "dec": 2.1, "bet": "A x"}
+                b = {**a, "book": bb, "dec": 2.05, "bet": "B y"}
+                c = 1 / 2.1 + 1 / 2.05
+                _, bad, _ = cb.run_rule_effect(a, b, c, (.2, .02))
+                va, vb = (cb.RUN_RULE[x][total] == "void" for x in (ba, bb))
+                if not va and not vb:
+                    assert bad is None
+                    continue
+                pays = []
+                for over_side_won in ((False,) if total else (True, False)):   # an over is final once it is over
+                    pa = 0 if va else (1 / 2.1 / c) * (1.1 if over_side_won else -1)
+                    pb = 0 if vb else (1 / 2.05 / c) * (-1 if over_side_won else 1.05)
+                    pays.append(pa + pb)
+                assert bad == pytest.approx(min(pays + ([1 / c - 1] if total else [])))
+
+
+def test_blowout_chances_follow_the_favorite():
+    even, big = cb.blowout_chances({("margin", 0): .5}), cb.blowout_chances({("margin", 5.5): .5})
+    away = cb.blowout_chances({("margin", -5.5): .5})
+    assert big[0] > even[0] > big[1] and away[1] == pytest.approx(big[0], abs=.02)
+    assert cb.blowout_chances({}) is None
+
+
+def test_run_rule_bonus_does_not_hide_a_clean_arb():
+    # FanDuel/DraftKings is a clean arb; FanDuel/BetRivers only looks better because of the bonus.
+    books = {"fanduel": rl(110, -140), "draftkings": rl(-140, 100), "betrivers": rl(-140, -103)}
+    o = next(o for o in cb.find_opportunities(game(books), NOW) if o["low"] == o["high"] == 5.5)
+    assert (o["kind"], o["book_b"], o["flags"]) == ("ARB", "draftkings", [])

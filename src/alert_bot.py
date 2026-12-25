@@ -24,6 +24,8 @@ logger = logging.getLogger(__name__)
 # Up to 10 named books cost 3 credits a call; 11 or more cost 6. Kalshi and
 # Polymarket are left out: their fees aren't in the quoted price.
 BOOKS = "williamhill_us,betrivers,betmgm,draftkings,fanduel,fanatics,hardrockbet,espnbet,novig,prophetx"
+# College swaps ProphetX for Bally Bet, whose run-rule refunds matter there.
+COLLEGE_BOOKS = BOOKS.replace("prophetx", "ballybet")
 CREDITS_PER_SCAN = 3
 SCAN_MINUTES = int(os.environ.get("ALERT_SCAN_MINUTES", "15"))
 LEAD = timedelta(hours=4)      # start scanning this long before a game
@@ -61,7 +63,7 @@ def scan_league(conn, league: League, now: datetime | None = None) -> dict:
         if ok:
             fmt = "%Y-%m-%dT%H:%M:%SZ"
             games, _ = client.get_odds(
-                sport_key=league.sport_key, bookmakers=BOOKS, markets="h2h,spreads,totals",
+                sport_key=league.sport_key, bookmakers=COLLEGE_BOOKS if league.college else BOOKS, markets="h2h,spreads,totals",
                 commence_time_from=now.strftime(fmt), commence_time_to=(now + WINDOW).strftime(fmt))
             record_client_quota(conn, client, endpoint=f"/sports/{league.sport_key}/odds", job_type="alert-bot")
         else:

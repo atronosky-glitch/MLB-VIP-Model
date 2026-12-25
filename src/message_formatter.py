@@ -385,7 +385,7 @@ def _arbitrage_line(o: dict[str, Any]) -> str:
         f"{header}\n"
         f"  {o.get('side_a', '?')} {_american(o.get('side_a_price'))} @ **{o.get('side_a_sportsbook', '?')}**"
         f"  vs  {o.get('side_b', '?')} {_american(o.get('side_b_price'))} @ **{o.get('side_b_sportsbook', '?')}**\n"
-        f"  Guaranteed ROI: {roi_str}"
+        f"  {'ROI unless the run rule ends it' if o.get('not_guaranteed') else 'Guaranteed ROI'}: {roi_str}"
         + (f"\n{split}" if split else "") + _note_lines(o)
     )
 
@@ -416,7 +416,8 @@ def _middle_line(o: dict[str, Any]) -> str:
         header,
         f"  {over_bet} @ **{o.get('over_sportsbook', '?')}** ({_american(o.get('over_price'))})"
         f"  /  {under_bet} @ **{o.get('under_sportsbook', '?')}** ({_american(o.get('under_price'))})",
-        f"  Best case: {best_str} | Worst case: {worst_str}",
+        f"  Best case: {best_str} | Worst case: {worst_str}"
+        + (" (unless the run rule ends it)" if o.get("not_guaranteed") else ""),
         _middle_stake_line(o),
     ]
     if o.get("verdict") == "WORTH_IT" and o.get("recommended_stake_units"):
