@@ -347,6 +347,23 @@ def _league_prefix(o: dict[str, Any]) -> str:
     return f"[{league}] " if league else ""
 
 
+# Arbitrage has no losing outcome for Kelly to size against, so it uses the
+# same cap as middles (src/middling.py MAX_STAKE_UNITS): 2 units in total.
+ARBITRAGE_TOTAL_UNITS = 2.0
+
+
+def _split_stake_line(total: float, legs: list[tuple[str, Any, Any]]) -> str | None:
+    """"Bet 1.02u on X @ book, 0.98u on Y @ book" from each leg's share of the
+    total, or None when a share is missing. 1 unit = 1% of bankroll."""
+    if any(pct is None for _, _, pct in legs):
+        return None
+    return "  **BET: " + "  +  ".join(f"{total * pct:.2f}u on {bet} @ {book}" for bet, book, pct in legs) + "**"
+
+
+def _note_lines(o: dict[str, Any]) -> str:
+    return "".join(f"\n  \u26A0\uFE0F {n}" for n in o.get("notes") or [])
+
+
 def _arbitrage_line(o: dict[str, Any]) -> str:
     player = o.get("player_name") or "?"
     market = (o.get("market_type") or "?").replace("_", " ").title()
@@ -360,11 +377,16 @@ def _arbitrage_line(o: dict[str, Any]) -> str:
     roi = o.get("guaranteed_roi_pct")
     roi_str = f"{roi:+.2f}%" if roi is not None else "?"
     header = f"**{_league_prefix(o)}{player}** — {market} ({matchup})"
+    split = _split_stake_line(ARBITRAGE_TOTAL_UNITS, [
+        (o.get("side_a", "?"), o.get("side_a_sportsbook") or o.get("side_a_book") or "?", o.get("side_a_stake_pct")),
+        (o.get("side_b", "?"), o.get("side_b_sportsbook") or o.get("side_b_book") or "?", o.get("side_b_stake_pct")),
+    ])
     return (
         f"{header}\n"
         f"  {o.get('side_a', '?')} {_american(o.get('side_a_price'))} @ **{o.get('side_a_sportsbook', '?')}**"
         f"  vs  {o.get('side_b', '?')} {_american(o.get('side_b_price'))} @ **{o.get('side_b_sportsbook', '?')}**\n"
         f"  Guaranteed ROI: {roi_str}"
+        + (f"\n{split}" if split else "") + _note_lines(o)
     )
 
 
@@ -386,18 +408,28 @@ def _middle_line(o: dict[str, Any]) -> str:
     best_str = f"{best:+.2f}%" if best is not None else "?"
     worst_str = f"{worst:+.2f}%" if worst is not None else "?"
     verdict_label = _VERDICT_LABELS.get(o.get("verdict"), _VERDICT_LABELS["UNKNOWN"])
+    # Run-line middles carry their own bet text ("LSU Tigers -1.5").
+    over_bet = o.get("over_bet") or f"Over {o.get('over_line', '?')}"
+    under_bet = o.get("under_bet") or f"Under {o.get('under_line', '?')}"
     header = f"**[{verdict_label}]** {_league_prefix(o)}{player} — {market} ({matchup})"
     lines = [
         header,
-        f"  Over {o.get('over_line', '?')} @ **{o.get('over_sportsbook', '?')}** ({_american(o.get('over_price'))})"
-        f"  /  Under {o.get('under_line', '?')} @ **{o.get('under_sportsbook', '?')}** ({_american(o.get('under_price'))})",
+        f"  {over_bet} @ **{o.get('over_sportsbook', '?')}** ({_american(o.get('over_price'))})"
+        f"  /  {under_bet} @ **{o.get('under_sportsbook', '?')}** ({_american(o.get('under_price'))})",
         f"  Best case: {best_str} | Worst case: {worst_str}",
         _middle_stake_line(o),
     ]
+    if o.get("verdict") == "WORTH_IT" and o.get("recommended_stake_units"):
+        split = _split_stake_line(o["recommended_stake_units"], [
+            (over_bet, o.get("over_sportsbook", "?"), o.get("over_stake_pct")),
+            (under_bet, o.get("under_sportsbook", "?"), o.get("under_stake_pct")),
+        ])
+        if split:
+            lines.append(split)
     hit_line = _middle_hit_probability_line(o)
     if hit_line:
         lines.append(hit_line)
-    return "\n".join(lines)
+    return "\n".join(lines) + _note_lines(o)
 
 
 def _middle_stake_line(o: dict[str, Any]) -> str:

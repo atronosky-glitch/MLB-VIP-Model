@@ -88,6 +88,36 @@ from src.runtime_metrics import (  # noqa: E402
     WORKER_STATE, HeartbeatThread, record_job_outcome, rss_mb, sport_for_job, summarize_result,
 )
 
+# ── Arbitrage/middle-only mode ────────────────────────────────────
+# The only jobs this mode runs: the odds scans that feed detection, the
+# detection/alert job itself, and backups. No college football, EV-pick
+# alerts, results posts, grading, Auto-Bet or Weather Edge.
+ARB_MIDDLE_ONLY_JOBS = frozenset({
+    "morning-run", "pregame-check", "schedule-refresh", "mlb-props-scan",
+    "morning-run-nfl", "pregame-check-nfl", "nfl-props-scan",
+    "wnba-odds-scan", "wnba-props-scan",
+    "college-baseball-scan", "arb-middle-scan", "backup",
+})
+COLLEGE_BASEBALL_SCAN_INTERVAL_MINUTES = 30
+
+
+def _college_baseball_enabled() -> bool:
+    return os.environ.get("COLLEGE_BASEBALL_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _arb_middle_only() -> bool:
+    """ARB_MIDDLE_ONLY=true/false. When unset it defaults to ON in
+    production, so a missing setting can never re-enable the other alerts."""
+    raw = os.environ.get("ARB_MIDDLE_ONLY", "").strip().lower()
+    if raw:
+        return raw not in ("0", "false", "no", "off")
+    return os.environ.get("MLB_ENVIRONMENT", "").strip().lower() == "production"
+
+
+def _job_allowed(job_type: str) -> bool:
+    return not _arb_middle_only() or job_type in ARB_MIDDLE_ONLY_JOBS
+
+
 TZ_NAME = os.environ.get("MLB_SCHEDULER_TIMEZONE", os.environ.get("MLB_TIMEZONE", "America/New_York"))
 
 
@@ -428,6 +458,18 @@ def _run_arb_middle_scan(conn: DB, config) -> dict:
     return {"status": "success", "results": results}
 
 
+def _run_college_baseball_scan(conn: DB, config) -> dict:
+    """College baseball: fetch odds, find arbs/middles, alert on new ones."""
+    from src.college_baseball import LEAGUE, run_scan
+
+    if not _college_baseball_enabled():
+        return {"status": "success", "skipped": True, "reason": "COLLEGE_BASEBALL_ENABLED is not set"}
+    results = {LEAGUE: run_scan(conn)}
+    _release_undeliverable_claims(conn, config, results)
+    _deliver_new_opportunity_alerts(conn, config, results)
+    return {"status": "success", "results": results}
+
+
 def _run_customer_autobet_scan(config) -> dict:
     """Per-customer Polymarket Auto-Bet pass (2026-09-21) -- the real
     production entry point for src/execution/customer_autobet.py.
@@ -533,6 +575,8 @@ def _deliver_new_opportunity_alerts(conn: DB, config, results: dict[str, dict]) 
     from database.db_manager import release_arbitrage_discord_claim, release_middle_discord_claim
 
     ev_urls = [u.strip() for u in config.discord_webhook_urls.split(",") if u.strip()]
+    if _arb_middle_only():
+        ev_urls = []
     arb_urls = [
         u.strip() for u in getattr(config, "discord_webhook_urls_arb_middle", "").split(",") if u.strip()
     ]
@@ -831,7 +875,7 @@ def _check_api_quota_and_alert(conn: DB, config) -> None:
         alert_text = "\n\n".join(messages)
 
         # Send to all configured Discord webhooks
-        if config.discord_webhook_urls:
+        if config.discord_webhook_urls and not _arb_middle_only():
             from src.discord_delivery import send_webhook_message
             urls = [u.strip() for u in config.discord_webhook_urls.split(",") if u.strip()]
             for url in urls:
@@ -857,6 +901,9 @@ def _execute_job(job_type: str, conn: DB, config, event_id: str | None = None) -
     keeping them distinct in scheduled_jobs makes the job history/logs
     self-explanatory without needing to inspect metadata.
     """
+    if not _job_allowed(job_type):
+        # Also covers jobs left queued in the database from before.
+        return {"status": "success", "skipped": True, "reason": "ARB_MIDDLE_ONLY"}
     dispatch = {
         "morning-run": lambda: _run_morning_scan(config),
         "pregame-check": lambda: _run_pregame_scan(conn, config, event_id),
@@ -868,6 +915,7 @@ def _execute_job(job_type: str, conn: DB, config, event_id: str | None = None) -
         "wnba-props-scan": lambda: _run_wnba_props_scan(config),
         "mlb-props-scan": lambda: _run_mlb_props_scan(config),
         "nfl-props-scan": lambda: _run_nfl_props_scan(config),
+        "college-baseball-scan": lambda: _run_college_baseball_scan(conn, config),
         "arb-middle-scan": lambda: _run_arb_middle_scan(conn, config),
         "weather-edge-scan": lambda: _run_weather_edge_scan(conn, config),
         "weather-edge-settle": lambda: _run_weather_edge_settle(conn, config),
@@ -1153,6 +1201,8 @@ def _create_job_if_not_queued(conn: DB, job_type: str, failure_cooldown_minutes:
     (launch audit 2026-09-24): without it a scan failing for a persistent
     reason (e.g. an exhausted provider quota) is re-queued on every
     scheduling check forever, burning provider requests."""
+    if not _job_allowed(job_type):
+        return None
     existing = conn.execute(
         "SELECT 1 FROM scheduled_jobs WHERE job_type = ? AND status IN ('pending','running') LIMIT 1",
         (job_type,),
@@ -1230,6 +1280,8 @@ def _check_and_schedule_cfb(conn: DB) -> None:
     """CFB: daily scan + pregame tracking, same policy as NFL's own
     scheduling — but no props branch at all, since CFB has no player
     props (see src/sports/cfb.py's module docstring)."""
+    if not _job_allowed("morning-run-cfb"):
+        return
     from src.league_schedule import cfb_should_run_daily_scan, cfb_should_run_pregame_check
 
     now = _now_local()
@@ -1349,6 +1401,8 @@ def _check_and_schedule_pregame(conn: DB) -> None:
 
 def _check_and_schedule_grading(conn: DB) -> None:
     """Check if grading needs scheduling (after games complete)."""
+    if not _job_allowed("grading"):
+        return
     # Final games can complete after 2 AM ET, so catch-up must run all day.
     from src.automation import schedule_catchup_grading, schedule_grading
     count = schedule_grading(conn)
@@ -1482,6 +1536,8 @@ def _check_and_schedule_daily_results_summary(conn: DB) -> None:
     converted to UTC) rather than a date-string prefix match, so it's
     correct regardless of which UTC calendar date the stored timestamp
     falls on."""
+    if not _job_allowed("daily-results-summary"):
+        return
     from src.automation import create_job
     now = _now_local()
     if now.hour < DAILY_RESULTS_SUMMARY_HOUR:
@@ -1589,6 +1645,7 @@ def run_worker_persistent(config) -> None:
     last_wnba_check = 0
     last_mlb_props_check = 0
     last_arb_middle_check = 0
+    last_college_baseball_check = 0
     last_weather_edge_check = 0
     last_weather_edge_settle_check = 0
     last_customer_autobet_check = 0
@@ -1679,6 +1736,13 @@ def run_worker_persistent(config) -> None:
                     logger.exception("[MLB] Props scheduling check failed")
                 last_mlb_props_check = now
 
+            # College baseball: the scan itself checks (for free) whether any
+            # game starts soon before spending odds credits.
+            if (_college_baseball_enabled()
+                    and now - last_college_baseball_check >= COLLEGE_BASEBALL_SCAN_INTERVAL_MINUTES * 60):
+                _create_job_if_not_queued(conn, "college-baseball-scan")
+                last_college_baseball_check = now
+
             # Arbitrage/middle scan: reads whatever odds a normal scan
             # already ingested, zero extra API cost, so this only needs
             # a plain interval check, not a "should I run" decision the
@@ -1693,7 +1757,7 @@ def run_worker_persistent(config) -> None:
             # (status "skipped") unless WEATHER_EDGE_ENABLED is set, so scheduling is harmless.
             from src.weather_edge.config import WeatherEdgeConfig as _WeatherEdgeConfig
             _we_cfg = _WeatherEdgeConfig.from_env()
-            if _we_cfg.enabled:
+            if _we_cfg.enabled and _job_allowed("weather-edge-scan"):
                 if now - last_weather_edge_check >= _we_cfg.scan_interval_minutes * 60:
                     job_id = _create_job_if_not_queued(conn, "weather-edge-scan")
                     if job_id:
@@ -1732,7 +1796,7 @@ def run_worker_persistent(config) -> None:
                 _check_api_quota_and_alert(conn, config)
 
             # Adaptive learning data collection (hourly)
-            if now_local.minute == 0 and now_local.second < 5:
+            if now_local.minute == 0 and now_local.second < 5 and _job_allowed("adaptive-learning"):
                 _run_adaptive_learning(conn, config)
 
             time.sleep(10)
@@ -1766,7 +1830,8 @@ def run_worker_once(config) -> None:
     try:
         _write_heartbeat(conn)
         _recover_stale_jobs(conn)
-        _run_catchup_grading(conn)
+        if _job_allowed("grading"):
+            _run_catchup_grading(conn)
         executed = _process_pending_jobs(conn, config)
         _check_and_schedule_morning_run(conn)
         _check_and_schedule_daily_results_summary(conn)
