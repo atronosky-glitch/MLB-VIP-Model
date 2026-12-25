@@ -11,10 +11,11 @@ from tests.test_college_baseball import ARB, game
 def bot(monkeypatch, tmp_path):
     import src.discord_delivery as dd
     import src.odds_api_client as oc
-    st = SimpleNamespace(events={}, calls=[], sent=[], broken=set())
+    st = SimpleNamespace(events={}, calls=[], sent=[], broken=set(), left=None)
 
     class Client:
-        def __init__(self, **k): self.last_quota = {}
+        def __init__(self, **k):
+            self.last_quota = {} if st.left is None else {"x-requests-remaining": str(st.left), "x-requests-last": "0"}
         def get_events(self, key):
             if key in st.broken:
                 raise RuntimeError("feed down")
@@ -85,3 +86,23 @@ def test_one_channel_gets_both_kinds(bot, monkeypatch, missing, target):
     bot.events = {"baseball_ncaa": [soon(gid="1"), mid]}
     bot.run()
     assert [u for u, _ in bot.sent] == [target, target]
+
+
+def test_bot_restarts_itself_when_monthly_credits_reset(bot):
+    bot.events, bot.left = {"americanfootball_nfl": [soon()]}, 50
+    bot.run()
+    assert bot.calls == []            # too low, so it holds off
+    bot.left = 20000
+    bot.run()
+    assert len(bot.calls) == 1 and len(bot.sent) == 1
+
+
+def test_each_kind_goes_to_its_own_channel_for_every_league(bot):
+    from tests.test_college_baseball import MID
+    now = datetime.now(timezone.utc)
+    start = (now + timedelta(hours=2)).isoformat()
+    for i, league in enumerate(alert_bot.LEAGUES):
+        bot.events[league.sport_key] = [soon(gid=f"a{i}"), game(MID, start=start, stamp=now.isoformat(), gid=f"m{i}")]
+    bot.run()
+    for league in alert_bot.LEAGUES:
+        assert {u for u, t in bot.sent if f"[{league.name}]" in t} == {"https://arb", "https://mid"}

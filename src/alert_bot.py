@@ -56,7 +56,11 @@ def scan_league(conn, league: League, now: datetime | None = None) -> dict:
 
     now = now or datetime.now(timezone.utc)
     client = OddsAPIClient(max_cache_age=60)
-    events, _ = client.get_events(league.sport_key)  # free
+    events, cached = client.get_events(league.sport_key)  # free
+    if not cached and getattr(client, "last_quota", None):
+        # The free call also reports the credits left. Without this, a low reading
+        # would block every scan for good, even after the monthly reset.
+        record_client_quota(conn, client, endpoint=f"/sports/{league.sport_key}/events", job_type="alert-bot")
     games, note = [], "no games starting soon"
     if any(now < _ts(e["commence_time"]) <= now + LEAD for e in events):
         ok, note = credit_budget_check(conn, CREDITS_PER_SCAN)
